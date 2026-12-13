@@ -196,22 +196,6 @@
           osc.stop(this.ctx.currentTime + 0.05);
         } catch(e) {}
       }
-      playPickup() {
-        if (this.muted || !this.ctx) return;
-        try {
-          const osc = this.ctx.createOscillator();
-          const gain = this.ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(587.33, this.ctx.currentTime); // D5
-          osc.frequency.setValueAtTime(880, this.ctx.currentTime + 0.08); // A5
-          gain.gain.setValueAtTime(0.12, this.ctx.currentTime);
-          gain.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + 0.3);
-          osc.connect(gain);
-          gain.connect(this.ctx.destination);
-          osc.start();
-          osc.stop(this.ctx.currentTime + 0.3);
-        } catch(e) {}
-      }
       playCash() {
         if (this.muted || !this.ctx) return;
         try {
@@ -371,6 +355,8 @@
     let totalLoot = 0;
     let bagsCarried = 0;
     let maxBags = 5;
+    let laserExposure = 0; // seconds spent in a beam, drives staged escalation
+    let laserZapCooldown = 0;
 
     // Particles array & ambient dust motes
     let particles = [];
@@ -397,8 +383,7 @@
       exposure: 0,
       noise: 0,
       isSneaking: false,
-      isDrilling: false,
-      drillProgress: 0
+      isDrilling: false
     };
 
     // Van at bottom street (y 548 - 600, center x 412 - 548)
@@ -426,41 +411,44 @@
     let guards = [
       {
         id: 1,
-        x: 220, y: 200, radius: 13, speed: 1.6,
-        waypoints: [{x:220,y:200},{x:220,y:480},{x:420,y:480},{x:420,y:200}],
-        wpIndex: 0, pauseTimer: 0,
+        x: 340, y: 200, radius: 13, speed: 1.6,
+        waypoints: [{x:340,y:200},{x:340,y:500},{x:430,y:500}],
+        wpIndex: 0,
         visionRange: 168, visionAngle: Math.PI / 3,
-        state: 'patrol', lastSeen: null, investigateTimer: 0,
+        state: 'patrol', investigateTarget: null, investigateTime: 0, stuckTime: 0,
         facing: Math.PI / 2
       },
       {
         id: 2,
-        x: 740, y: 200, radius: 13, speed: 1.6,
-        waypoints: [{x:740,y:200},{x:740,y:480},{x:540,y:480},{x:540,y:200}],
-        wpIndex: 0, pauseTimer: 0,
+        x: 620, y: 200, radius: 13, speed: 1.6,
+        waypoints: [{x:620,y:200},{x:620,y:500},{x:530,y:500}],
+        wpIndex: 0,
         visionRange: 168, visionAngle: Math.PI / 3,
-        state: 'patrol', lastSeen: null, investigateTimer: 0,
+        state: 'patrol', investigateTarget: null, investigateTime: 0, stuckTime: 0,
         facing: Math.PI / 2
       },
       {
         id: 3,
         x: 480, y: 220, radius: 13, speed: 1.7,
         waypoints: [{x:350,y:220},{x:610,y:220},{x:610,y:400},{x:350,y:400}],
-        wpIndex: 0, pauseTimer: 0,
+        wpIndex: 0,
         visionRange: 168, visionAngle: Math.PI / 3,
-        state: 'patrol', lastSeen: null, investigateTimer: 0,
+        state: 'patrol', investigateTarget: null, investigateTime: 0, stuckTime: 0,
         facing: 0
       },
       {
         id: 4,
         x: 480, y: 110, radius: 13, speed: 1.5,
         waypoints: [{x:350,y:110},{x:610,y:110}],
-        wpIndex: 0, pauseTimer: 0,
+        wpIndex: 0,
         visionRange: 150, visionAngle: Math.PI / 3,
-        state: 'patrol', lastSeen: null, investigateTimer: 0,
+        state: 'patrol', investigateTarget: null, investigateTime: 0, stuckTime: 0,
         facing: 0
       }
     ];
+
+    // Patrol routes as authored; noise investigation never mutates these.
+    guards.forEach(g => { g.homeWaypoints = g.waypoints.map(w => ({ x: w.x, y: w.y })); });
 
     // Cameras (3 sweeping security cameras)
     let cameras = [
@@ -517,15 +505,20 @@
       thief.exposure = 0;
       thief.noise = 0;
       thief.isDrilling = false;
-      thief.drillProgress = 0;
       vault.isOpen = false;
       vault.currentDrill = 0;
       lootItems.forEach(item => item.collected = false);
-      guards.forEach((g, i) => {
+      laserExposure = 0;
+      laserZapCooldown = 0;
+      guards.forEach(g => {
+        g.waypoints = g.homeWaypoints.map(w => ({ x: w.x, y: w.y }));
         g.x = g.waypoints[0].x;
         g.y = g.waypoints[0].y;
         g.wpIndex = 0;
         g.state = 'patrol';
+        g.investigateTarget = null;
+        g.investigateTime = 0;
+        g.stuckTime = 0;
       });
     }
 
@@ -560,13 +553,81 @@
       return (ua >= 0 && ua <= 1 && ub >= 0 && ub <= 1);
     }
 
+    // The vault mouth in the back wall is solid until the vault is drilled open,
+    // so the gold behind it cannot be reached early.
+    const VAULT_DOOR = { x: 452, y: 70, w: 56, h: 16, type: 'wall' };
+    function solidRects() {
+      return vault.isOpen ? WALLS : WALLS.concat(VAULT_DOOR);
+    }
+    // Walls, pillars and the reception counter block sight; low planters do not.
+    function blocksSight(w) {
+      return w.type === 'wall' || w.type === 'pillar' || w.type === 'counter';
+    }
+    function losBlocked(x1, y1, x2, y2) {
+      for (let w of solidRects()) {
+        if (blocksSight(w) && lineIntersectsRect(x1, y1, x2, y2, w)) return true;
+      }
+      return false;
+    }
+    // Distance from a point to a segment (laser hit test).
+    function distToSegment(px, py, x1, y1, x2, y2) {
+      const dx = x2 - x1, dy = y2 - y1;
+      const len2 = dx * dx + dy * dy;
+      let t = len2 === 0 ? 0 : ((px - x1) * dx + (py - y1) * dy) / len2;
+      t = Math.max(0, Math.min(1, t));
+      return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+    }
+    // Nearest hit distance of a ray against the solid rects, capped at maxDist.
+    function raycast(x, y, angle, maxDist) {
+      const dx = Math.cos(angle), dy = Math.sin(angle);
+      let best = maxDist;
+      for (let w of solidRects()) {
+        if (!blocksSight(w)) continue;
+        let tmin = 0, tmax = best;
+        if (Math.abs(dx) < 1e-9) {
+          if (x < w.x || x > w.x + w.w) continue;
+        } else {
+          let t1 = (w.x - x) / dx, t2 = (w.x + w.w - x) / dx;
+          if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+          tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+          if (tmin > tmax) continue;
+        }
+        if (Math.abs(dy) < 1e-9) {
+          if (y < w.y || y > w.y + w.h) continue;
+        } else {
+          let t1 = (w.y - y) / dy, t2 = (w.y + w.h - y) / dy;
+          if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+          tmin = Math.max(tmin, t1); tmax = Math.min(tmax, t2);
+          if (tmin > tmax) continue;
+        }
+        if (tmin > 0 && tmin < best) best = tmin;
+      }
+      return best;
+    }
+    // Vision cone polygon clipped by obstacles, with radial gradient falloff.
+    function drawVisionCone(x, y, facing, span, range, rgb, alpha) {
+      const grad = ctx.createRadialGradient(x, y, 0, x, y, range);
+      grad.addColorStop(0, `rgba(${rgb}, ${alpha})`);
+      grad.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      const rays = 28;
+      for (let i = 0; i <= rays; i++) {
+        const a = facing - span / 2 + (span * i) / rays;
+        const d = raycast(x, y, a, range);
+        ctx.lineTo(x + Math.cos(a) * d, y + Math.sin(a) * d);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
     // --- UPDATE LOOP ---
-    let lastTime = performance.now();
     function update(dt) {
       // Update ambient dust motes
       particles.forEach(p => {
-        p.x += p.vx;
-        p.y += p.vy;
+        p.x += p.vx * dt * 60;
+        p.y += p.vy * dt * 60;
         if (p.y < 60) p.y = 532;
         if (p.x < 160) p.x = 800;
         if (p.x > 800) p.x = 160;
@@ -630,9 +691,9 @@
       }
 
       // Move X with collision
-      let newX = thief.x + dx * currentSpeed;
+      let newX = thief.x + dx * currentSpeed * dt * 60;
       let collidedX = false;
-      for (let w of WALLS) {
+      for (let w of solidRects()) {
         if (checkRectCollision(newX, thief.y, thief.radius, w)) {
           collidedX = true;
           break;
@@ -641,9 +702,9 @@
       if (!collidedX) thief.x = newX;
 
       // Move Y with collision
-      let newY = thief.y + dy * currentSpeed;
+      let newY = thief.y + dy * currentSpeed * dt * 60;
       let collidedY = false;
-      for (let w of WALLS) {
+      for (let w of solidRects()) {
         if (checkRectCollision(thief.x, newY, thief.radius, w)) {
           collidedY = true;
           break;
@@ -666,7 +727,7 @@
         }
         if (l.active) {
           // Check collision with laser line
-          if (lineIntersectLine(thief.x - 6, thief.y - 6, thief.x + 6, thief.y + 6, l.x1, l.y1, l.x2, l.y2)) {
+          if (distToSegment(thief.x, thief.y, l.x1, l.y1, l.x2, l.y2) < thief.radius * 0.75) {
             if (l.type === 'high' && thief.isSneaking) {
               // Ducking under high beam successfully
             } else {
@@ -676,17 +737,26 @@
         }
       });
 
+      laserZapCooldown = Math.max(0, laserZapCooldown - dt);
       if (inLaser) {
         thief.exposure += dt * 80;
-        sound.playLaserZap();
-        if (alarmLevel === 'CALM') {
-          alarmLevel = 'SUSPICIOUS';
-          sound.playSuspicion();
-        } else if (alarmLevel === 'SUSPICIOUS') {
+        laserExposure += dt;
+        if (laserZapCooldown === 0) {
+          sound.playLaserZap();
+          laserZapCooldown = 0.35;
+        }
+        // Staged escalation by time in the beam, not by frame count:
+        // a brush past a beam raises suspicion; lingering trips the alarm.
+        if (laserExposure > 1.2 && alarmLevel !== 'ALARM') {
           alarmLevel = 'ALARM';
           lockdownTimer = 25;
           sound.playCaught();
+        } else if (laserExposure > 0.25 && alarmLevel === 'CALM') {
+          alarmLevel = 'SUSPICIOUS';
+          sound.playSuspicion();
         }
+      } else {
+        laserExposure = Math.max(0, laserExposure - dt * 0.5);
       }
 
       // Drilling / Interacting (E key)
@@ -716,14 +786,14 @@
             vault.isOpen = true;
             thief.isDrilling = false;
             sound.playWin();
-            // Trigger screen shake & alarm spike
+            // Cracking the vault trips the full alarm.
             alarmLevel = 'ALARM';
             lockdownTimer = 25;
           }
         } else {
           // Check collecting loot
           lootItems.forEach(item => {
-            if (!item.collected && Math.hypot(thief.x - item.x, thief.y - item.y) < 28) {
+            if (!item.collected && (item.type !== 'gold' || vault.isOpen) && Math.hypot(thief.x - item.x, thief.y - item.y) < 28) {
               item.collected = true;
               totalLoot += item.value;
               bagsCarried++;
@@ -745,20 +815,41 @@
       // Guards update & Vision check
       let thiefExposed = false;
       guards.forEach(g => {
-        // Patrol movement
-        let targetWP = g.waypoints[g.wpIndex];
-        let angleToWP = Math.atan2(targetWP.y - g.y, targetWP.x - g.x);
-        g.facing = angleToWP;
-        g.x += Math.cos(angleToWP) * g.speed;
-        g.y += Math.sin(angleToWP) * g.speed;
-
-        if (Math.hypot(targetWP.x - g.x, targetWP.y - g.y) < 6) {
-          g.wpIndex = (g.wpIndex + 1) % g.waypoints.length;
+        // Noise reaction: investigate the noise source without touching the
+        // authored patrol route, then fall back to patrol.
+        if (thief.noise > 40 && Math.hypot(thief.x - g.x, thief.y - g.y) < 200) {
+          g.investigateTarget = { x: thief.x, y: thief.y };
+          g.investigateTime = 4;
+          g.state = 'investigate';
         }
 
-        // Noise reaction
-        if (thief.noise > 40 && Math.hypot(thief.x - g.x, thief.y - g.y) < 200) {
-          g.waypoints[g.wpIndex] = { x: thief.x, y: thief.y };
+        let target = g.state === 'investigate' && g.investigateTarget
+          ? g.investigateTarget
+          : g.waypoints[g.wpIndex];
+        let angleToTarget = Math.atan2(target.y - g.y, target.x - g.x);
+        g.facing = angleToTarget;
+
+        // Axis-separated movement with wall collision, so guards slide along
+        // walls instead of walking through them.
+        const step = g.speed * dt * 60;
+        const tryX = g.x + Math.cos(angleToTarget) * step;
+        const tryY = g.y + Math.sin(angleToTarget) * step;
+        let moved = false;
+        if (!solidRects().some(w => checkRectCollision(tryX, g.y, g.radius, w))) { g.x = tryX; moved = true; }
+        if (!solidRects().some(w => checkRectCollision(g.x, tryY, g.radius, w))) { g.y = tryY; moved = true; }
+        g.stuckTime = moved ? 0 : g.stuckTime + dt;
+
+        const reached = Math.hypot(target.x - g.x, target.y - g.y) < 6;
+        if (g.state === 'investigate') {
+          g.investigateTime -= dt;
+          if (reached || g.investigateTime <= 0 || g.stuckTime > 1.5) {
+            g.state = 'patrol';
+            g.investigateTarget = null;
+            g.stuckTime = 0;
+          }
+        } else if (reached || g.stuckTime > 1.5) {
+          g.wpIndex = (g.wpIndex + 1) % g.waypoints.length;
+          g.stuckTime = 0;
         }
 
         // Vision cone check
@@ -771,13 +862,7 @@
           let angleDiff = Math.abs(Math.atan2(Math.sin(angleToThief - g.facing), Math.cos(angleToThief - g.facing)));
           if (angleDiff < g.visionAngle / 2) {
             // Check line of sight blocking through walls
-            let blocked = false;
-            for (let w of WALLS) {
-              if (w.type === 'wall' && lineIntersectsRect(g.x, g.y, thief.x, thief.y, w)) {
-                blocked = true;
-                break;
-              }
-            }
+            let blocked = losBlocked(g.x, g.y, thief.x, thief.y);
             if (!blocked) {
               thiefExposed = true;
               let exposureRate = thief.isSneaking ? 25 : 55;
@@ -790,7 +875,7 @@
 
       // Cameras update & Vision check
       cameras.forEach(c => {
-        c.angle += c.speed;
+        c.angle += c.speed * dt * 60;
         if (c.angle > c.sweepMax || c.angle < c.sweepMin) {
           c.speed *= -1;
         }
@@ -799,13 +884,7 @@
           let angleToThief = Math.atan2(thief.y - c.y, thief.x - c.x);
           let angleDiff = Math.abs(Math.atan2(Math.sin(angleToThief - c.angle), Math.cos(angleToThief - c.angle)));
           if (angleDiff < c.angleSpan / 2) {
-            let blocked = false;
-            for (let w of WALLS) {
-              if (w.type === 'wall' && lineIntersectsRect(c.x, c.y, thief.x, thief.y, w)) {
-                blocked = true;
-                break;
-              }
-            }
+            let blocked = losBlocked(c.x, c.y, thief.x, thief.y);
             if (!blocked) {
               thiefExposed = true;
               thief.exposure += dt * 65;
@@ -1056,27 +1135,20 @@
 
       // 5. Light Cones (Guards & Cameras) - Obstacle-clipped radial gradient falloff
       ctx.save();
-      // Guards vision cones
+      // Guards vision cones: raycast polygon clipped by walls, pillars and
+      // the counter, fading with distance.
       guards.forEach(g => {
-        ctx.fillStyle = alarmLevel === 'ALARM' ? 'rgba(239, 68, 68, 0.18)' : 'rgba(245, 196, 81, 0.12)';
-        ctx.beginPath();
-        ctx.moveTo(g.x, g.y);
         const currentRange = thief.isSneaking ? 128 : g.visionRange;
-        let startA = g.facing - g.visionAngle / 2;
-        let endA = g.facing + g.visionAngle / 2;
-        ctx.arc(g.x, g.y, currentRange, startA, endA);
-        ctx.closePath();
-        ctx.fill();
+        if (alarmLevel === 'ALARM') {
+          drawVisionCone(g.x, g.y, g.facing, g.visionAngle, currentRange, '239, 68, 68', 0.36);
+        } else {
+          drawVisionCone(g.x, g.y, g.facing, g.visionAngle, currentRange, '245, 196, 81', 0.24);
+        }
       });
 
-      // Cameras vision cones
+      // Cameras vision cones, same clipping.
       cameras.forEach(c => {
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.15)';
-        ctx.beginPath();
-        ctx.moveTo(c.x, c.y);
-        ctx.arc(c.x, c.y, c.range, c.angle - c.angleSpan/2, c.angle + c.angleSpan/2);
-        ctx.closePath();
-        ctx.fill();
+        drawVisionCone(c.x, c.y, c.angle, c.angleSpan, c.range, '56, 189, 248', 0.30);
       });
       ctx.restore();
 
@@ -1142,8 +1214,6 @@
         ctx.arc(-Math.cos(thief.angle) * 10, -Math.sin(thief.angle) * 10, 4 + bagsCarried * 1.5, 0, Math.PI * 2);
         ctx.fill();
       }
-
-      ctx.restore();
 
       ctx.restore();
 
