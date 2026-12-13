@@ -1,50 +1,32 @@
-import * as http from 'node:http';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
+// Midnight Vault — make.fun best-heist-game entry hand-in script (Node 22+, stdlib only).
+// `node main.ts` hands the game in by copying game/ and screenshots/ into the output
+// directory and writing dossier.json, then exits.
+// `node serve.ts` serves the game locally at http://localhost:8080 for local play.
 
-const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 8080;
-const PUBLIC_DIR = path.join(import.meta.dirname || process.cwd(), 'game');
+import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildDossier } from './vendor/makefun-game.ts';
 
-const MIME_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
-};
+const here = fileURLToPath(new URL('.', import.meta.url));
+const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const server = http.createServer((req, res) => {
-  const urlPath = req.url === '/' ? '/index.html' : (req.url || '/index.html');
-  const safePath = path.normalize(urlPath).replace(/^(\.\.[\/\\])+/, '');
-  const filePath = path.join(PUBLIC_DIR, safePath);
+mkdirSync(out, { recursive: true });
+cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) {
+  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+}
 
-  if (!filePath.startsWith(PUBLIC_DIR)) {
-    res.writeHead(403, { 'Content-Type': 'text/plain' });
-    res.end('403 Forbidden');
-    return;
-  }
+writeFileSync(
+  join(out, 'dossier.json'),
+  buildDossier(out, {
+    text_max_bytes: 163840,
+    screenshots: { max: 4, max_bytes: 262144 },
+    game_max_files: 993,
+    game_max_bytes: 50331648,
+    game_path_max_bytes: 1000,
+  }),
+);
 
-  fs.stat(filePath, (err, stats) => {
-    if (err || !stats.isFile()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('404 Not Found');
-      return;
-    }
-
-    const ext = path.extname(filePath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-
-    res.writeHead(200, { 'Content-Type': contentType });
-    fs.createReadStream(filePath).pipe(res);
-  });
-});
-
-server.listen(PORT, () => {
-  console.log(`========================================`);
-  console.log(`  MIDNIGHT VAULT - NEON-NOIR HEIST GAME`);
-  console.log(`  Server running on http://localhost:${PORT}`);
-  console.log(`========================================`);
-});
+console.log('Midnight Vault: dossier.json written.');
